@@ -1,6 +1,7 @@
 using FinGuardAML.Models;
 using FinGuardAML.Services;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
 
 namespace FinGuardAML.Controllers;
 
@@ -14,11 +15,13 @@ public sealed class RiskController : ControllerBase
 {
     private readonly RiskScoringService _scoring;
     private readonly TransactionStore _store;
+    private readonly ILogger<RiskController> _logger;
 
-    public RiskController(RiskScoringService scoring, TransactionStore store)
+    public RiskController(RiskScoringService scoring, TransactionStore store, ILogger<RiskController> logger)
     {
         _scoring = scoring;
         _store = store;
+        _logger = logger;
     }
 
     /// <summary>Оценить риск транзакции и сохранить результат.</summary>
@@ -33,7 +36,7 @@ public sealed class RiskController : ControllerBase
     /// <returns>Созданная оценка риска с идентификатором транзакции.</returns>
     /// <response code="201">Результат расчёта успешно создан.</response>
     /// <response code="400">Некорректные входные данные или неизвестная валюта.</response>
-    /// <response code="503">Внешний сервис курсов валют недоступен и нет сохранённого курса.</response>
+    /// <response code="503">Внешний сервис курсов валют недоступен и нет сохранённого курса, либо БД недоступна.</response>
     [HttpPost("risk-score")]
     [ProducesResponseType(typeof(RiskAssessment), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -44,7 +47,7 @@ public sealed class RiskController : ControllerBase
         try
         {
             var result = await _scoring.EvaluateAsync(request, ct);
-            _store.Add(result);
+            _store.Add(result, request);
             return CreatedAtAction(nameof(GetTransaction),
                 new { id = result.TransactionId }, result);
         }
@@ -56,28 +59,58 @@ public sealed class RiskController : ControllerBase
         {
             return StatusCode(503, new { error = ex.Message });
         }
+        catch (SqliteException ex)
+        {
+            return DatabaseUnavailable(ex);
+        }
     }
 
     /// <summary>Получить список обработанных транзакций.</summary>
-    /// <remarks>Пока результаты хранятся в памяти приложения и теряются после перезапуска.</remarks>
+    /// <remarks>Результаты хранятся в SQLite и сохраняются после перезапуска. Сначала возвращаются новые записи.</remarks>
     /// <returns>Массив оценок риска, либо пустой массив.</returns>
     /// <response code="200">Список возвращён успешно.</response>
+    /// <response code="503">База данных недоступна.</response>
     [HttpGet("transactions")]
     [ProducesResponseType(typeof(IReadOnlyList<RiskAssessment>), StatusCodes.Status200OK)]
-    public ActionResult<IReadOnlyList<RiskAssessment>> GetTransactions() =>
-        Ok(_store.GetAll());
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public ActionResult<IReadOnlyList<RiskAssessment>> GetTransactions()
+    {
+        try
+        {
+            return Ok(_store.GetAll());
+        }
+        catch (SqliteException ex)
+        {
+            return DatabaseUnavailable(ex);
+        }
+    }
 
     /// <summary>Получить сохранённую транзакцию по идентификатору GUID.</summary>
     /// <param name="id">Уникальный идентификатор транзакции (GUID).</param>
     /// <returns>Ранее рассчитанная оценка риска.</returns>
     /// <response code="200">Транзакция найдена.</response>
     /// <response code="404">Транзакция с указанным GUID не найдена.</response>
+    /// <response code="503">База данных недоступна.</response>
     [HttpGet("transactions/{id:guid}")]
     [ProducesResponseType(typeof(RiskAssessment), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public ActionResult<RiskAssessment> GetTransaction(Guid id)
     {
-        var found = _store.Find(id);
-        return found is null ? NotFound() : Ok(found);
+        try
+        {
+            var found = _store.Find(id);
+            return found is null ? NotFound() : Ok(found);
+        }
+        catch (SqliteException ex)
+        {
+            return DatabaseUnavailable(ex);
+        }
+    }
+
+    private ObjectResult DatabaseUnavailable(SqliteException ex)
+    {
+        _logger.LogError("Ошибка SQLite (код {ErrorCode}).", ex.SqliteErrorCode);
+        return StatusCode(503, new { error = "База данных временно недоступна." });
     }
 }
