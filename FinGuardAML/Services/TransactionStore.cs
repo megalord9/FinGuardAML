@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using FinGuardAML.Models;
 using Microsoft.Data.Sqlite;
@@ -33,7 +34,9 @@ public sealed class TransactionStore
     public void Initialize()
     {
         using var connection = Open();
+        using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             CREATE TABLE IF NOT EXISTS transactions (
                 transaction_id TEXT PRIMARY KEY NOT NULL,
@@ -69,6 +72,113 @@ public sealed class TransactionStore
                 ON risk_assessments(calculated_at_utc DESC, transaction_id);
             """;
         command.ExecuteNonQuery();
+        EnsureUniqueClientIds(connection, transaction);
+        transaction.Commit();
+    }
+
+    // Ключ сравнения: без крайних пробелов, с нормализацией Unicode и регистра.
+    private static string ClientIdKey(string clientId) =>
+        clientId.Trim().Normalize(NormalizationForm.FormC).ToUpperInvariant();
+
+    // Миграция существующей БД выполняется один раз внутри той же транзакции.
+    // Сохраняет все GUID, суммы, оценки и связанные записи.
+    private static void EnsureUniqueClientIds(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "PRAGMA table_info(transactions);";
+        bool hasKey = false;
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+                if (reader.GetString(1) == "client_id_key")
+                    hasKey = true;
+        }
+
+        if (!hasKey)
+        {
+            command.CommandText = "ALTER TABLE transactions ADD COLUMN client_id_key TEXT NOT NULL DEFAULT '';";
+            command.ExecuteNonQuery();
+
+            // Старейшая запись сохраняет имя; остальные получают свободный суффикс.
+            command.CommandText = """
+                SELECT t.transaction_id, t.client_id
+                FROM transactions AS t
+                LEFT JOIN risk_assessments AS r ON r.transaction_id = t.transaction_id
+                ORDER BY r.calculated_at_utc, t.transaction_id;
+                """;
+            var rows = new List<(string Id, string Name)>();
+            using (var reader = command.ExecuteReader())
+            {
+                while (reader.Read())
+                    rows.Add((reader.GetString(0), reader.GetString(1)));
+            }
+
+            // Не занимаем имена, уже принадлежавшие другим операциям.
+            var occupied = new HashSet<string>(rows.Select(row => ClientIdKey(row.Name)), StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            command.CommandText = """
+                UPDATE transactions SET client_id = $name, client_id_key = $key
+                WHERE transaction_id = $id;
+                """;
+            var nameParameter = command.Parameters.Add("$name", SqliteType.Text);
+            var keyParameter = command.Parameters.Add("$key", SqliteType.Text);
+            var idParameter = command.Parameters.Add("$id", SqliteType.Text);
+
+            foreach (var row in rows)
+            {
+                var name = row.Name.Trim();
+                if (name.Length == 0)
+                    name = "TRANSACTION-" + row.Id;
+                var key = ClientIdKey(name);
+                if (!seen.Add(key))
+                {
+                    var prefix = name;
+                    int suffix = 2;
+                    do
+                    {
+                        name = prefix + "-" + suffix.ToString(Culture);
+                        key = ClientIdKey(name);
+                        suffix++;
+                    } while (!occupied.Add(key));
+                    seen.Add(key);
+                }
+                else
+                {
+                    occupied.Add(key);
+                }
+
+                nameParameter.Value = name;
+                keyParameter.Value = key;
+                idParameter.Value = row.Id;
+                command.ExecuteNonQuery();
+            }
+            command.Parameters.Clear();
+        }
+
+        command.CommandText = """
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_client_id_key
+                ON transactions(client_id_key);
+
+            CREATE TRIGGER IF NOT EXISTS validate_client_id_key_insert
+            BEFORE INSERT ON transactions
+            WHEN NEW.client_id_key = ''
+            BEGIN
+                SELECT RAISE(ABORT, 'client_id_key is required');
+            END;
+            """;
+        command.ExecuteNonQuery();
+    }
+
+    public bool ClientIdExists(string clientId)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT 1 FROM transactions WHERE client_id_key = $key LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$key", ClientIdKey(clientId));
+        return command.ExecuteScalar() is not null;
     }
 
     public void Add(RiskAssessment entry, TransactionRequest request)
@@ -81,16 +191,17 @@ public sealed class TransactionStore
             command.Transaction = transaction;
             command.CommandText = """
                 INSERT INTO transactions (
-                    transaction_id, client_id, amount, currency, transaction_type,
+                    transaction_id, client_id, client_id_key, amount, currency, transaction_type,
                     sender_country, receiver_country, counterparty_type,
                     operations_last_30_days, total_amount_last_30_days
                 ) VALUES (
-                    $id, $client, $amount, $currency, $type,
+                    $id, $client, $clientKey, $amount, $currency, $type,
                     $sender, $receiver, $counterpartyType, $operations, $total
-                );
+                ) ON CONFLICT(client_id_key) DO NOTHING;
                 """;
             command.Parameters.AddWithValue("$id", entry.TransactionId.ToString("D"));
-            command.Parameters.AddWithValue("$client", entry.ClientId);
+            command.Parameters.AddWithValue("$client", entry.ClientId.Trim());
+            command.Parameters.AddWithValue("$clientKey", ClientIdKey(entry.ClientId));
             command.Parameters.AddWithValue("$amount", DecimalText(entry.Amount));
             command.Parameters.AddWithValue("$currency", entry.Currency);
             command.Parameters.AddWithValue("$type", request.TransactionType.ToUpperInvariant());
@@ -99,7 +210,8 @@ public sealed class TransactionStore
             command.Parameters.AddWithValue("$counterpartyType", request.CounterpartyType.ToUpperInvariant());
             command.Parameters.AddWithValue("$operations", request.OperationsLast30Days);
             command.Parameters.AddWithValue("$total", DecimalText(request.TotalAmountLast30Days));
-            command.ExecuteNonQuery();
+            if (command.ExecuteNonQuery() == 0)
+                throw new DuplicateClientIdException();
         }
 
         using (var command = connection.CreateCommand())
@@ -210,4 +322,12 @@ public sealed class TransactionStore
         Recommendation = reader.GetString(14),
         CalculatedAtUtc = DateTimeOffset.ParseExact(reader.GetString(15), "O", Culture)
     };
+}
+
+// Конфликт имени операции, а не сбой доступа к SQLite.
+public sealed class DuplicateClientIdException : Exception
+{
+    public const string ErrorMessage = "Такой идентификатор клиента уже существует. Введите другой.";
+
+    public DuplicateClientIdException() : base(ErrorMessage) { }
 }
