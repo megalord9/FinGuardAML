@@ -6,6 +6,7 @@ namespace FinGuardAML.Models;
 public sealed class TransactionRequest
 {
     [Required]
+    [StringLength(100)]
     public string ClientId { get; set; } = "";
 
     [Range(typeof(decimal), "0.01", "999999999999",

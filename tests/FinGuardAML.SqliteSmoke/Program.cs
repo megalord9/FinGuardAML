@@ -29,10 +29,10 @@ try
         TotalAmountLast30Days = 123456789012.34m
     };
 
-    RiskAssessment Result(int score, int minute) => new()
+    RiskAssessment Result(int score, int minute, string clientId) => new()
     {
         TransactionId = Guid.NewGuid(),
-        ClientId = input.ClientId,
+        ClientId = clientId,
         Amount = input.Amount,
         Currency = input.Currency,
         AmountRub = input.Amount,
@@ -48,9 +48,9 @@ try
         CalculatedAtUtc = new DateTimeOffset(2026, 12, 21, 12, minute, 0, TimeSpan.Zero)
     };
 
-    var created = Result(70, 0);
-    var newer = Result(75, 1);
-    var rejected = Result(101, 2);
+    var created = Result(70, 0, input.ClientId);
+    var newer = Result(75, 1, "TEST-002");
+    var rejected = Result(101, 2, "TEST-INVALID");
 
     var store = CreateStore();
     store.Initialize();
@@ -67,6 +67,16 @@ try
     Assert(JsonSerializer.Serialize(reopened.Find(created.TransactionId)) ==
         JsonSerializer.Serialize(created), "Assessment was not restored exactly.");
     Assert(reopened.Find(Guid.NewGuid()) is null, "Unknown transaction must return null.");
+    Assert(reopened.ClientIdExists("  test-'001  "), "Case and whitespace must not bypass uniqueness.");
+    try
+    {
+        reopened.Add(Result(70, 3, "  test-'001  "), input);
+        throw new Exception("Duplicate client ID accepted.");
+    }
+    catch (DuplicateClientIdException)
+    {
+        Assert(reopened.GetAll().Count == 2, "Duplicate generated an extra row.");
+    }
 
     // Недопустимый балл нарушит CHECK второй таблицы: первая вставка тоже откатывается.
     try
@@ -79,6 +89,8 @@ try
         // Expected constraint violation.
     }
 
+    Assert(!reopened.ClientIdExists(rejected.ClientId), "Rejected transaction reserved the name.");
+
     using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         { DataSource = path, ForeignKeys = true }.ToString()))
     {
@@ -89,7 +101,36 @@ try
         Assert(Convert.ToInt64(command.ExecuteScalar()) == 0L, "Incomplete transaction was not rolled back.");
     }
 
-    Console.WriteLine("OK: SQLite persistence, ordering, exact values, lookup, rollback.");
+    // Имитируем базу старой версии с повтором и уже занятым суффиксом -2.
+    var reserved = Result(70, 4, input.ClientId + "-2");
+    reopened.Add(reserved, input);
+    using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        { DataSource = path, ForeignKeys = true }.ToString()))
+    {
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            DROP TRIGGER validate_client_id_key_insert;
+            DROP INDEX ux_transactions_client_id_key;
+            ALTER TABLE transactions DROP COLUMN client_id_key;
+            UPDATE transactions SET client_id = $name WHERE transaction_id = $id;
+            """;
+        command.Parameters.AddWithValue("$name", input.ClientId);
+        command.Parameters.AddWithValue("$id", newer.TransactionId.ToString("D"));
+        command.ExecuteNonQuery();
+    }
+
+    var migrated = CreateStore();
+    migrated.Initialize();
+    Assert(migrated.GetAll().Count == 3, "Migration lost records.");
+    Assert(migrated.Find(created.TransactionId)?.ClientId == created.ClientId, "First name changed.");
+    Assert(migrated.Find(newer.TransactionId)?.ClientId == input.ClientId + "-3", "Duplicate not renamed safely.");
+    Assert(migrated.Find(reserved.TransactionId)?.ClientId == reserved.ClientId, "Existing suffix lost.");
+    Assert(migrated.Find(newer.TransactionId)?.RiskScore == newer.RiskScore, "Risk result was lost.");
+    migrated.Initialize();
+    Assert(migrated.Find(newer.TransactionId)?.ClientId == input.ClientId + "-3", "Migration is not idempotent.");
+
+    Console.WriteLine("OK: SQLite persistence, ordering, exact values, lookup, rollback, unique client IDs, migration.");
 }
 finally
 {

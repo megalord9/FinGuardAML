@@ -36,20 +36,32 @@ public sealed class RiskController : ControllerBase
     /// <returns>Созданная оценка риска с идентификатором транзакции.</returns>
     /// <response code="201">Результат расчёта успешно создан.</response>
     /// <response code="400">Некорректные входные данные или неизвестная валюта.</response>
+    /// <response code="409">Идентификатор клиента уже использован.</response>
     /// <response code="503">Внешний сервис курсов валют недоступен и нет сохранённого курса, либо БД недоступна.</response>
     [HttpPost("risk-score")]
     [ProducesResponseType(typeof(RiskAssessment), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<ActionResult<RiskAssessment>> Calculate(
         [FromBody] TransactionRequest request, CancellationToken ct)
     {
         try
         {
+            request.ClientId = request.ClientId.Trim();
+            // До запроса к ЦБ РФ/OpenSanctions: повтор не расходует внешнюю квоту.
+            if (_store.ClientIdExists(request.ClientId))
+                return DuplicateClientId();
+
             var result = await _scoring.EvaluateAsync(request, ct);
             _store.Add(result, request);
             return CreatedAtAction(nameof(GetTransaction),
                 new { id = result.TransactionId }, result);
+        }
+        catch (DuplicateClientIdException)
+        {
+            // Уникальный индекс гарантирует защиту и при параллельных запросах.
+            return DuplicateClientId();
         }
         catch (ArgumentException ex)
         {
@@ -107,6 +119,9 @@ public sealed class RiskController : ControllerBase
             return DatabaseUnavailable(ex);
         }
     }
+
+    private ConflictObjectResult DuplicateClientId() =>
+        Conflict(new { error = DuplicateClientIdException.ErrorMessage, field = "clientId" });
 
     private ObjectResult DatabaseUnavailable(SqliteException ex)
     {
