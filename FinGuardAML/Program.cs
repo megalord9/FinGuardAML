@@ -36,6 +36,9 @@ builder.Services.AddSingleton<TransactionStore>();
 
 var app = builder.Build();
 
+// Создаём таблицы на первом запуске, не удаляя существующие записи.
+app.Services.GetRequiredService<TransactionStore>().Initialize();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
